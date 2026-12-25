@@ -54,26 +54,30 @@ interface PlayerState {
 }
 ```
 
-## Subscription Patterns
+## Transport
 
-### 1. Room Subscription
+Realtime runs on a Cloudflare Worker + Durable Object per room (`worker/`), not Supabase Realtime. Supabase is only the database. Do not add `supabase.channel(...)` or `postgres_changes` subscriptions.
+
+### Listening
 ```typescript
-const roomSubscription = supabase
-  .channel('room')
-  .on('postgres_changes', {
-    event: '*',
-    schema: 'public',
-    table: 'room',
-    filter: `id=eq.${roomId}`
-  }, handleRoomChange)
+import { useRoomEvent, usePresence, useRoomReconnect } from '~/hooks/useRoomRealtime'
+import { RoomEvents } from '~/lib/realtime/roomSocket'
+
+useRoomEvent<Room>(room.code, RoomEvents.roomUpdated, (updatedRoom) => { ... })
+const members = usePresence(room.code, { self: { key: `player-${id}`, data: { name } }, onJoin, onLeave })
+useRoomReconnect(room.code, () => refetch())
 ```
 
-### 2. Player Subscription
+### Sending
+Whoever writes to Supabase sends the matching event right after the write. Events skip the sender.
 ```typescript
-const playerSubscription = supabase
-  .channel('players')
-  .on('presence', { event: 'sync' }, handlePlayerSync)
+import { publishRoomEvent, RoomEvents } from '~/lib/realtime/roomSocket'
+
+const { data } = await supabase.from('room').update({ status }).eq('id', id).select().single()
+await publishRoomEvent(room.code, RoomEvents.roomUpdated, data)
 ```
+
+Events: `room:updated` (full room row), `player:updated` (player row), `bingo-claim`, `bingo-result`.
 
 ## Error Handling
 

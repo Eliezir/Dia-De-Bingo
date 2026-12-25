@@ -7,6 +7,8 @@ import { Button } from '~/components/ui/button'
 import { toast } from 'sonner'
 import { useUpdateRoomStatus } from '~/hooks/useRoom'
 import { supabase } from '~/lib/supabase/client'
+import { usePresence, useRoomEvent } from '~/hooks/useRoomRealtime'
+import { RoomEvents } from '~/lib/realtime/roomSocket'
 import type { Player } from '~/types/game'
 
 
@@ -29,7 +31,6 @@ interface WaitingRoomAdminProps {
 
 export function WaitingRoomAdmin({ room, onGameStart }: WaitingRoomAdminProps) {
   const [isQrModalOpen, setQrModalOpen] = useState(false)
-  const [onlinePlayers, setOnlinePlayers] = useState<any[]>([])
   const [playersData, setPlayersData] = useState<Record<number, Player>>({})
   const updateStatusMutation = useUpdateRoomStatus()
   
@@ -57,84 +58,30 @@ export function WaitingRoomAdmin({ room, onGameStart }: WaitingRoomAdminProps) {
     loadPlayersData()
   }, [room.id])
 
-  useEffect(() => {
-    const channel = supabase.channel(`room:${room.code}`, {
-      config: {
-        presence: {
-          key: `host-${room.host_id}`,
-        },
+  const onlinePlayers = usePresence(room.code, {
+    self: {
+      key: `host-${room.host_id}`,
+      data: {
+        name: isChristmas ? 'Papai Noel' : 'Anfitrião',
+        is_host: true,
+        host_id: room.host_id,
       },
-    })
+    },
+    onJoin: (member) => {
+      if (member.name) toast.info(`${member.name} entrou na sala!`)
+    },
+    onLeave: (member) => {
+      if (member.name) toast.info(`${member.name} saiu da sala.`)
+    },
+  })
 
-    channel
-      .on('presence', { event: 'sync' }, () => {
-        const newState = channel.presenceState()
-        const players = Object.values(newState).map((p: any) => p[0]).filter(Boolean)
-        setOnlinePlayers(players)
-      })
-      .on('presence', { event: 'join' }, ({ newPresences }) => {
-        const newPlayers = newPresences.map((p: any) => p[0]).filter(Boolean)
-        if (newPlayers.length > 0 && newPlayers[0]?.name) {
-          toast.info(`${newPlayers[0].name} entrou na sala!`)
-          setOnlinePlayers(prev => [...prev, ...newPlayers])
-        }
-      })
-      .on('presence', { event: 'leave' }, ({ leftPresences }) => {
-        const leftPlayers = leftPresences.map((p: any) => p[0]).filter(Boolean)
-        if (leftPlayers.length > 0 && leftPlayers[0]?.name) {
-          toast.info(`${leftPlayers[0].name} saiu da sala.`)
-          setOnlinePlayers(prev => prev.filter(p => !leftPresences.some(lp => lp.key === p.key)))
-        }
-      })
-
-    channel.subscribe(async (status) => {
-      if (status === 'SUBSCRIBED') {
-        await channel.track({ 
-          name: isChristmas ? 'Papai Noel' : 'Anfitrião',
-          is_host: true,
-          host_id: room.host_id,
-        })
-      }
-    })
-      
-    return () => {
-      channel.unsubscribe()
-    }
-  }, [room.code, room.host_id, isChristmas])
-
-  useEffect(() => {
-    const playerUpdateChannel = supabase.channel(`admin-player-updates-${room.id}`)
-      .on(
-        'postgres_changes',
-        { 
-          event: 'UPDATE', 
-          schema: 'public', 
-          table: 'player', 
-          filter: `room_id=eq.${room.id}` 
-        },
-        (payload) => {
-          const updatedPlayer = payload.new as Player
-          
-          setPlayersData(prev => ({
-            ...prev,
-            [updatedPlayer.id]: updatedPlayer
-          }))
-          
-          setOnlinePlayers(prev => 
-            prev.map(p => 
-              p.player_id === updatedPlayer.id 
-                ? { ...p, avatar_config: updatedPlayer.avatar_config }
-                : p
-            )
-          )
-        }
-      )
-      .subscribe()
-      
-    return () => {
-      playerUpdateChannel.unsubscribe()
-    }
-  }, [room.id])
+  useRoomEvent<Player>(room.code, RoomEvents.playerUpdated, (updatedPlayer) => {
+    if (updatedPlayer.room_id !== room.id) return
+    setPlayersData(prev => ({
+      ...prev,
+      [updatedPlayer.id]: { ...prev[updatedPlayer.id], ...updatedPlayer },
+    }))
+  })
 
   const roomUrl = `https://dia-de-bingo.vercel.app/room/${room.code}`
 
@@ -252,14 +199,14 @@ export function WaitingRoomAdmin({ room, onGameStart }: WaitingRoomAdminProps) {
           transition={{ duration: 0.6, delay: 0.2 }}
         >
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-            {onlinePlayers.map((player, index) => {
+            {onlinePlayers.map((player) => {
               const playerData = playersData[player.player_id]
               const avatarConfig = player.avatar_config || playerData?.avatar_config
               const displayName = player.is_host && isChristmas ? 'Papai Noel' : player.name
               const isHostAndChristmas = player.is_host && isChristmas
               
               return (
-                <div key={`${player.name}-${index}`} className="p-4 rounded-lg bg-black/20 text-white flex flex-col items-center justify-center gap-2">
+                <div key={player.key} className="p-4 rounded-lg bg-black/20 text-white flex flex-col items-center justify-center gap-2">
                   {isHostAndChristmas ? (
                     <img
                       src="/santa-avatar.png"

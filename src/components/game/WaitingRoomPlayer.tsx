@@ -7,6 +7,8 @@ import { Badge } from '~/components/ui/badge'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '~/components/ui/dialog'
 import { toast } from 'sonner'
 import { supabase } from '~/lib/supabase/client'
+import { usePresence, useRoomEvent } from '~/hooks/useRoomRealtime'
+import { publishRoomEvent, RoomEvents } from '~/lib/realtime/roomSocket'
 import { BingoSheet } from './BingoSheet'
 import { AvatarBuilder } from './AvatarBuilder'
 import { savePlayerToStorage, clearMarkedNumbersStorage, saveAvatarConfig, getAvatarConfig } from '~/utils/playerStorage'
@@ -21,7 +23,6 @@ interface WaitingRoomPlayerProps {
 }
 
 export function WaitingRoomPlayer({ room, currentPlayer }: WaitingRoomPlayerProps) {
-  const [onlinePlayers, setOnlinePlayers] = useState<any[]>([])
   const [bingoSheet, setBingoSheet] = useState<number[][]>([])
   const [avatarConfig, setAvatarConfig] = useState<AvatarConfig | null>(() => {
     // Try to load from currentPlayer first (from Supabase)
@@ -69,114 +70,32 @@ export function WaitingRoomPlayer({ room, currentPlayer }: WaitingRoomPlayerProp
     }
   }, [currentPlayer.bingo_sheet])
 
-  useEffect(() => {
-    const channel = supabase.channel(`room:${room.code}`, {
-      config: {
-        presence: {
-          key: `player-${currentPlayer.id}`,
-        },
+  const onlinePlayers = usePresence(room.code, {
+    self: {
+      key: `player-${currentPlayer.id}`,
+      data: {
+        name: currentPlayer.name,
+        is_host: false,
+        player_id: currentPlayer.id,
+        avatar_config: avatarConfig,
       },
-    })
+    },
+    onJoin: (member) => {
+      if (member.name) toast.info(`${member.name} entrou na sala!`)
+    },
+    onLeave: (member) => {
+      if (member.name) toast.info(`${member.name} saiu da sala.`)
+    },
+  })
 
-    // Listen to presence events
-    channel
-      .on('presence', { event: 'sync' }, () => {
-        const newState = channel.presenceState()
-        const players = Object.values(newState).map((p: any) => p[0]).filter(Boolean)
-        setOnlinePlayers(players)
-      })
-      .on('presence', { event: 'join' }, ({ newPresences }) => {
-        const newPlayers = newPresences.map((p: any) => p[0]).filter(Boolean)
-        if (newPlayers.length > 0 && newPlayers[0]?.name) {
-          toast.info(`${newPlayers[0].name} entrou na sala!`)
-          setOnlinePlayers(prev => [...prev, ...newPlayers])
-        }
-      })
-      .on('presence', { event: 'leave' }, ({ leftPresences }) => {
-        const leftPlayers = leftPresences.map((p: any) => p[0]).filter(Boolean)
-        if (leftPlayers.length > 0 && leftPlayers[0]?.name) {
-          toast.info(`${leftPlayers[0].name} saiu da sala.`)
-          setOnlinePlayers(prev => prev.filter(p => !leftPresences.some(lp => lp.key === p.key)))
-        }
-      })
-
-    channel.subscribe(async (status) => {
-      if (status === 'SUBSCRIBED') {
-        await channel.track({ 
-          name: currentPlayer.name,
-          is_host: false,
-          player_id: currentPlayer.id,
-          avatar_config: avatarConfig,
-        })
-      }
-    })
-      
-    return () => {
-      channel.unsubscribe()
+  useRoomEvent<Room>(room.code, RoomEvents.roomUpdated, (updatedRoom) => {
+    if (updatedRoom.id !== room.id) return
+    if (updatedRoom.status === 'playing') {
+      window.location.href = `/room/${room.code}`
+    } else if (updatedRoom.status === 'finished') {
+      window.location.href = `/room/${room.code}/game-over`
     }
-  }, [room.code, currentPlayer.id, currentPlayer.name, avatarConfig])
-
-  // Listen to room status changes
-  useEffect(() => {
-    const roomStatusChannel = supabase.channel(`waiting-room-status-${room.id}`)
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'room', filter: `id=eq.${room.id}` },
-        (payload) => {
-          const updatedRoom = payload.new as Room
-          
-          if (updatedRoom.status === 'playing') {
-            // Redirect to game when admin starts the game
-            window.location.href = `/room/${room.code}`
-          } else if (updatedRoom.status === 'finished') {
-            // Redirect to game over when game is finished
-            window.location.href = `/room/${room.code}/game-over`
-          }
-        }
-      )
-      .subscribe()
-      
-    return () => {
-      roomStatusChannel.unsubscribe()
-    }
-  }, [room.id, room.code])
-
-  // Listen to player avatar updates
-  useEffect(() => {
-    const playerUpdateChannel = supabase.channel(`player-avatar-updates-${room.id}`)
-      .on(
-        'postgres_changes',
-        { 
-          event: 'UPDATE', 
-          schema: 'public', 
-          table: 'player', 
-          filter: `room_id=eq.${room.id}` 
-        },
-        (payload) => {
-          const updatedPlayer = payload.new as Player
-          
-          // If this is the current player, update local state
-          if (updatedPlayer.id === currentPlayer.id && updatedPlayer.avatar_config) {
-            setAvatarConfig(updatedPlayer.avatar_config)
-            saveAvatarConfig(currentPlayer.id, updatedPlayer.avatar_config)
-          }
-          
-          // Update online players list with new avatar
-          setOnlinePlayers(prev => 
-            prev.map(p => 
-              p.player_id === updatedPlayer.id 
-                ? { ...p, avatar_config: updatedPlayer.avatar_config }
-                : p
-            )
-          )
-        }
-      )
-      .subscribe()
-      
-    return () => {
-      playerUpdateChannel.unsubscribe()
-    }
-  }, [room.id, currentPlayer.id])
+  })
 
   const handleGenerateNewSheet = async () => {
     try {
@@ -196,7 +115,8 @@ export function WaitingRoomPlayer({ room, currentPlayer }: WaitingRoomPlayerProp
           bingo_sheet: data.bingoSheet
         }
         savePlayerToStorage(updatedPlayer, room.code)
-        
+        publishRoomEvent(room.code, RoomEvents.playerUpdated, updatedPlayer).catch(() => {})
+
         clearMarkedNumbersStorage(room.code, currentPlayer.id)
         
         toast.success('Nova cartela gerada!')
@@ -354,10 +274,11 @@ export function WaitingRoomPlayer({ room, currentPlayer }: WaitingRoomPlayerProp
                 
                 // Save to Supabase
                 try {
-                  await updateAvatarMutation.mutateAsync({
+                  const updated = await updateAvatarMutation.mutateAsync({
                     playerId: currentPlayer.id,
                     avatarConfig: config
                   })
+                  publishRoomEvent(room.code, RoomEvents.playerUpdated, updated).catch(() => {})
                   
                   toast.success('Avatar salvo com sucesso!')
                 } catch (error) {
@@ -410,12 +331,12 @@ export function WaitingRoomPlayer({ room, currentPlayer }: WaitingRoomPlayerProp
           variants={itemVariants}
         >
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-            {onlinePlayers.map((player, index) => {
+            {onlinePlayers.map((player) => {
               const displayName = player.is_host && isChristmas ? 'Papai Noel' : player.name
               const isHostAndChristmas = player.is_host && isChristmas
               
               return (
-                <div key={`${player.name}-${index}`} className="p-4 rounded-lg bg-black/20 text-white flex flex-col items-center justify-center gap-2">
+                <div key={player.key} className="p-4 rounded-lg bg-black/20 text-white flex flex-col items-center justify-center gap-2">
                   {isHostAndChristmas ? (
                     <img
                       src="/santa-avatar.png"

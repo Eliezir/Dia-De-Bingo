@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { supabase } from '~/lib/supabase/client'
 import { toast } from 'sonner'
+import { publishRoomEvent, RoomEvents } from '~/lib/realtime/roomSocket'
 import type { Player, Room } from '~/types/game'
 
 interface CreateRoomRequest {
@@ -124,8 +125,11 @@ export const useUpdateRoomStatus = () => {
       if (error) throw new Error(error.message)
       return data
     },
-    onSuccess: (data) => {
+    onSuccess: async (data: Room) => {
       queryClient.setQueryData(roomKeys.detail(data.code), data)
+      await publishRoomEvent(data.code, RoomEvents.roomUpdated, data).catch(() => {
+        toast.error('Os jogadores podem não ter recebido a atualização. Peça para recarregarem a página.')
+      })
       toast.success('Status da sala atualizado')
     },
     onError: (error: Error) => {
