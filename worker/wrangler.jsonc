@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dia-de-bingo-realtime",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "BINGO_ROOM", "class_name": "BingoRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BingoRoom"] }],
+  "vars": {
+    // Comma-separated list of allowed browser origins ("*" allows all, "*.vercel.app" allows subdomains).
+    "ALLOWED_ORIGINS": "https://dia-de-bingo.vercel.app,*.vercel.app,http://localhost:3000"
+  }
+}
