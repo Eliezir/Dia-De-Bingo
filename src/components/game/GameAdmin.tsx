@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { motion } from 'framer-motion'
 import { Icon } from '@iconify/react'
 import Avatar from 'react-nice-avatar'
@@ -13,6 +13,9 @@ import { toast } from 'sonner'
 import { supabase } from '~/lib/supabase/client'
 import { BingoSheet } from './BingoSheet'
 import { BingoResult } from './BingoResult'
+import { NumberDraw, type DrawPhase } from './NumberDraw'
+import { useRoomEvent, useRoomReconnect } from '~/hooks/useRoomRealtime'
+import { publishRoomEvent, RoomEvents } from '~/lib/realtime/roomSocket'
 import { useAudioPlayer } from '~/hooks/useAudioPlayer'
 import { getRandomAudio, markAudioAsUsed, getRandomPhrase, markPhraseAsUsed } from '~/utils/audioManager'
 import type { Room, Player } from '~/types/game'
@@ -24,13 +27,13 @@ interface GameAdminProps {
 export function GameAdmin({ room }: GameAdminProps) {
   const { playAudio } = useAudioPlayer()
   const [currentRoom, setCurrentRoom] = useState(room)
-  const [isDrawing, setIsDrawing] = useState(false)
+  const [drawPhase, setDrawPhase] = useState<DrawPhase>('idle')
+  const pendingDrawRef = useRef<Room | null>(null)
   const [players, setPlayers] = useState<Player[]>([])
   const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null)
   const [showBingoCheck, setShowBingoCheck] = useState(false)
   const [playerMarkedNumbers, setPlayerMarkedNumbers] = useState<Set<number>>(new Set())
   const [searchTerm, setSearchTerm] = useState('')
-  const [isRouletteSpinning, setIsRouletteSpinning] = useState(false)
   const [rouletteNumber, setRouletteNumber] = useState<number | null>(null)
   const [isVerifyingBingo, setIsVerifyingBingo] = useState(false)
   const [showBingoResult, setShowBingoResult] = useState(false)
@@ -46,7 +49,6 @@ export function GameAdmin({ room }: GameAdminProps) {
   const [bingoClaims, setBingoClaims] = useState<
     { claimId: number; playerId: number; name: string; avatarConfig?: any; status: 'pending' | 'win' | 'lose'; createdAt?: string; resultPhrase?: string | null }[]
   >([])
-  const [bingoChannel, setBingoChannel] = useState<any>(null)
   const [showBingoClaimsModal, setShowBingoClaimsModal] = useState(false)
 
   useEffect(() => {
@@ -57,49 +59,44 @@ export function GameAdmin({ room }: GameAdminProps) {
     loadBingoClaims()
   }, [currentRoom.round])
 
-  useEffect(() => {
-    const roomSubscription = subscribeToRoomChanges()
-    const playerSubscription = subscribeToPlayerChanges()
-
-    return () => {
-      roomSubscription?.unsubscribe()
-      playerSubscription?.unsubscribe()
-    }
-  }, [])
-
-  useEffect(() => {
-    const channel = supabase
-      .channel(`bingo:${room.id}`)
-      .on('broadcast', { event: 'bingo-claim' }, async (event) => {
-        const payload = event.payload as { playerId: number; name: string; avatarConfig?: any; claimId: number; round?: number }
-        if (payload.round && payload.round !== currentRoom.round) return
-        await loadBingoClaims()
-        toast.success(`${payload.name} chamou BINGO!`, {
-          duration: 8000,
-          className: 'bg-yellow-500 text-black font-bold text-lg border-4 border-yellow-600 shadow-2xl',
-          style: {
-            animation: 'pulse 2s infinite',
-          },
-          action: {
-            label: 'Verificar',
-            onClick: () => {
-              const player = players.find(p => p.id === payload.playerId)
-              if (player) handleCheckPlayerBingo(player)
-            }
-          },
-          icon: '🎯',
-        })
+  useRoomEvent<{ playerId: number; name: string; avatarConfig?: any; claimId: number; round?: number }>(
+    room.code,
+    RoomEvents.bingoClaim,
+    async (payload) => {
+      if (payload.round && payload.round !== currentRoom.round) return
+      await loadBingoClaims()
+      toast.success(`${payload.name} chamou BINGO!`, {
+        duration: 8000,
+        className: 'bg-yellow-500 text-black font-bold text-lg border-4 border-yellow-600 shadow-2xl',
+        style: {
+          animation: 'pulse 2s infinite',
+        },
+        action: {
+          label: 'Verificar',
+          onClick: () => {
+            const player = players.find(p => p.id === payload.playerId)
+            if (player) handleCheckPlayerBingo(player)
+          }
+        },
+        icon: '🎯',
       })
-      .on('broadcast', { event: 'bingo-result' }, async (event) => {
-        await loadBingoClaims()
-      })
-      .subscribe()
+    },
+  )
 
-    setBingoChannel(channel)
-    return () => {
-      channel.unsubscribe()
-    }
-  }, [room.id, players, currentRoom.round])
+  useRoomEvent(room.code, RoomEvents.bingoResult, () => {
+    loadBingoClaims()
+  })
+
+  useRoomEvent<Player>(room.code, RoomEvents.playerUpdated, () => {
+    loadPlayers()
+  })
+
+  useRoomReconnect(room.code, async () => {
+    loadPlayers()
+    loadBingoClaims()
+    const { data } = await supabase.from('room').select('*').eq('id', room.id).single()
+    if (data && drawPhase === 'idle') setCurrentRoom(data)
+  })
 
   const loadPlayers = async () => {
     const { data, error } = await supabase
@@ -150,70 +147,42 @@ export function GameAdmin({ room }: GameAdminProps) {
     }))
   }
 
-  const subscribeToRoomChanges = () => {
-    const channel = supabase
-      .channel(`room:${room.id}`)
-      .on('postgres_changes', {
-        event: '*',
-        schema: 'public',
-        table: 'room',
-        filter: `id=eq.${room.id}`
-      }, (payload) => {
-        if (payload.new) {
-          const updatedRoom = payload.new as Room
-          const previousRound = currentRoom.round
-          setCurrentRoom(updatedRoom)
-          if (updatedRoom.round !== previousRound) {
-            loadBingoClaims()
-          }
-        }
-      })
-      .subscribe()
-    
-    return channel
-  }
-
-  const subscribeToPlayerChanges = () => {
-    const channel = supabase
-      .channel(`players:${room.id}`)
-      .on('postgres_changes', {
-        event: '*',
-        schema: 'public',
-        table: 'player',
-        filter: `room_id=eq.${room.id}`
-      }, () => {
-        loadPlayers()
-      })
-      .subscribe()
-    
-    return channel
-  }
-
   const handleDrawNumber = async () => {
-    if (isDrawing || currentRoom.drawn_numbers.length >= 90) return
+    if (drawPhase !== 'idle' || currentRoom.drawn_numbers.length >= 90) return
 
-    setIsDrawing(true)
-    setIsRouletteSpinning(true)
-
-    setTimeout(() => {
-      setIsRouletteSpinning(false)
-      setIsDrawing(false)
-    }, 2000)
+    setDrawPhase('spinning')
+    const minSpin = new Promise(resolve => setTimeout(resolve, 1600))
 
     try {
       const { data, error } = await supabase.functions.invoke('draw-number', {
         body: { roomId: room.id }
       })
+      if (error || typeof data?.number !== 'number') throw error ?? new Error('No number returned')
 
-      if (error) {
-        toast.error('Erro ao sortear número')
-        return
+      const { data: latestRoom } = await supabase.from('room').select('*').eq('id', room.id).single()
+      const updatedRoom: Room = latestRoom ?? {
+        ...currentRoom,
+        drawn_numbers: [...currentRoom.drawn_numbers, data.number],
       }
 
+      publishRoomEvent(room.code, RoomEvents.roomUpdated, updatedRoom).catch(() => {
+        toast.error('Os jogadores podem não ter recebido o número sorteado')
+      })
+
+      await minSpin
+      pendingDrawRef.current = updatedRoom
       setRouletteNumber(data.number)
+      setDrawPhase('revealing')
     } catch (error) {
       toast.error('Erro ao sortear número')
+      setDrawPhase('idle')
     }
+  }
+
+  const handleRevealComplete = () => {
+    if (pendingDrawRef.current) setCurrentRoom(pendingDrawRef.current)
+    pendingDrawRef.current = null
+    setDrawPhase('idle')
   }
 
   const handleCheckPlayerBingo = async (player: Player) => {
@@ -299,19 +268,15 @@ export function GameAdmin({ room }: GameAdminProps) {
         if (error) throw error
       }
 
-      if (bingoChannel) {
-        bingoChannel.send({
-          type: 'broadcast',
-          event: 'bingo-result',
-          payload: {
-            playerId: selectedPlayer.id,
-            result: 'win',
-            phrase: selectedPhrase,
-            playerName: selectedPlayer.name,
-            avatarConfig: selectedPlayer.avatar_config
-          }
-        })
-      }
+      publishRoomEvent(room.code, RoomEvents.bingoResult, {
+        playerId: selectedPlayer.id,
+        result: 'win',
+        phrase: selectedPhrase,
+        playerName: selectedPlayer.name,
+        avatarConfig: selectedPlayer.avatar_config
+      }).catch(() => {
+        toast.error('Os jogadores podem não ter recebido o resultado')
+      })
 
       setBingoResult({
         result: 'win',
@@ -362,19 +327,15 @@ export function GameAdmin({ room }: GameAdminProps) {
         if (error) throw error
       }
 
-      if (bingoChannel) {
-        bingoChannel.send({
-          type: 'broadcast',
-          event: 'bingo-result',
-          payload: {
-            playerId: selectedPlayer.id,
-            result: 'lose',
-            phrase: selectedPhrase,
-            playerName: selectedPlayer.name,
-            avatarConfig: selectedPlayer.avatar_config
-          }
-        })
-      }
+      publishRoomEvent(room.code, RoomEvents.bingoResult, {
+        playerId: selectedPlayer.id,
+        result: 'lose',
+        phrase: selectedPhrase,
+        playerName: selectedPlayer.name,
+        avatarConfig: selectedPlayer.avatar_config
+      }).catch(() => {
+        toast.error('Os jogadores podem não ter recebido o resultado')
+      })
 
       setBingoResult({
         result: 'lose',
@@ -412,19 +373,22 @@ export function GameAdmin({ room }: GameAdminProps) {
 
   const handleBackToWaitingRoom = async () => {
     try {
-      const { error } = await supabase
+      const { data: updatedRoom, error } = await supabase
         .from('room')
         .update({ 
           status: 'waiting', 
           drawn_numbers: []
         })
         .eq('id', room.id)
+        .select()
+        .single()
 
       if (error) {
         toast.error('Erro ao voltar à sala de espera')
         return
       }
 
+      await publishRoomEvent(room.code, RoomEvents.roomUpdated, updatedRoom).catch(() => {})
       toast.success('Voltando à sala de espera')
       
       window.location.href = `/room/${room.code}`
@@ -435,16 +399,19 @@ export function GameAdmin({ room }: GameAdminProps) {
 
   const handleEndGame = async () => {
     try {
-      const { error } = await supabase
+      const { data: updatedRoom, error } = await supabase
         .from('room')
         .update({ status: 'finished' })
         .eq('id', room.id)
+        .select()
+        .single()
 
       if (error) {
         toast.error('Erro ao finalizar jogo')
         return
       }
 
+      await publishRoomEvent(room.code, RoomEvents.roomUpdated, updatedRoom).catch(() => {})
       toast.success('Jogo finalizado')
       
       localStorage.removeItem(`markedNumbers_${room.code}`)
@@ -669,47 +636,28 @@ export function GameAdmin({ room }: GameAdminProps) {
               </CardTitle>
             </CardHeader>
             <CardContent className="text-center">
-              <div className="mb-6">
-                <motion.div
-                  key={isRouletteSpinning ? 'spinning' : 'stopped'}
-                  className="text-8xl font-bold text-white bg-white/20 rounded-2xl p-8 inline-block min-w-[200px]"
-                  animate={isRouletteSpinning ? { 
-                    scale: [1, 1.1, 1],
-                    rotate: [0, 360, 0]
-                  } : { rotate: 0 }}
-                  transition={isRouletteSpinning ? {
-                    duration: 0.5,
-                    repeat: Infinity,
-                    ease: "easeInOut"
-                  } : {
-                    duration: 0.3,
-                    ease: "easeOut"
-                  }}
-                >
-                  {rouletteNumber ? (
-                    <div className="flex flex-col items-center">
-                      <span className="text-4xl font-bold text-white/80">
-                        {getBingoLetter(rouletteNumber)}
-                      </span>
-                      <span className="text-8xl font-bold text-white">
-                        {rouletteNumber}
-                      </span>
-                    </div>
-                  ) : (
-                    '?'
-                  )}
-                </motion.div>
+              <div className="mb-8">
+                <NumberDraw
+                  phase={drawPhase}
+                  drawnNumber={rouletteNumber}
+                  drawnNumbers={currentRoom.drawn_numbers}
+                  onRevealComplete={handleRevealComplete}
+                />
               </div>
-              
+
               <div className="flex justify-center">
                 <Button
                   onClick={handleDrawNumber}
-                  disabled={isDrawing || currentRoom.drawn_numbers.length >= 90}
+                  disabled={drawPhase !== 'idle' || currentRoom.drawn_numbers.length >= 90}
                   size="lg"
-                  className={`${isChristmas ? 'bg-red-600 hover:bg-red-700' : 'bg-green-600 hover:bg-green-700'} text-white font-bold text-xl px-8 py-4`}
+                  className={`${isChristmas ? 'bg-red-600 hover:bg-red-700' : 'bg-green-600 hover:bg-green-700'} text-white font-bold text-xl px-8 py-4 transition-transform active:scale-[0.97]`}
                 >
                   {isChristmas ? '🎄' : <Icon icon="material-symbols:casino" className="mr-2 text-2xl" />}
-                  {isDrawing ? 'Girando...' : isChristmas ? 'Sortear Número de Natal!' : 'Sortear Número'}
+                  {drawPhase !== 'idle'
+                    ? 'Sorteando...'
+                    : currentRoom.drawn_numbers.length >= 90
+                      ? 'Todos os números sorteados'
+                      : isChristmas ? 'Sortear Número de Natal!' : 'Sortear Número'}
                 </Button>
               </div>
             </CardContent>
@@ -832,8 +780,8 @@ export function GameAdmin({ room }: GameAdminProps) {
                 <div className="w-1/3 bg-gray-50 border border-gray-200 rounded-lg p-4">
                   <h4 className="font-semibold text-gray-900 mb-3">Números Sorteados ({currentRoom.drawn_numbers.length})</h4>
                   <div className="grid grid-cols-6 gap-1 max-h-80 overflow-y-auto">
-                    {currentRoom.drawn_numbers
-                      .sort((a, b) => a - b) 
+                    {[...currentRoom.drawn_numbers]
+                      .sort((a, b) => a - b)
                       .map(num => {
                         const bingoInfo = formatBingoNumber(num)
                         return (

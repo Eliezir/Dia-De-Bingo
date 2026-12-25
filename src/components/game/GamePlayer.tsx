@@ -3,6 +3,8 @@ import { motion } from 'framer-motion'
 import { Icon } from '@iconify/react'
 import { useNavigate } from '@tanstack/react-router'
 import { supabase } from '~/lib/supabase/client'
+import { useRoomEvent, useRoomReconnect } from '~/hooks/useRoomRealtime'
+import { publishRoomEvent, RoomEvents } from '~/lib/realtime/roomSocket'
 import { BingoSheet } from './BingoSheet'
 import { BingoResult } from './BingoResult'
 import { Badge } from '~/components/ui/badge'
@@ -26,7 +28,6 @@ export function GamePlayer({ room, currentPlayer }: GamePlayerProps) {
   const [bingoClaims, setBingoClaims] = useState<
     { claimId: number; playerId: number; name: string; avatarConfig?: any; status: 'pending' | 'win' | 'lose'; phrase?: string }[]
   >([])
-  const [bingoChannel, setBingoChannel] = useState<any>(null)
   const [currentBingoResult, setCurrentBingoResult] = useState<{
     playerId: number;
     result: 'win' | 'lose';
@@ -36,34 +37,35 @@ export function GamePlayer({ room, currentPlayer }: GamePlayerProps) {
   } | null>(null)
   const [showBingoConfirmation, setShowBingoConfirmation] = useState(false)
 
-  useEffect(() => {
-    const fetchLatestRoom = async () => {
-      try {
-        const { data, error } = await supabase
-          .from('room')
-          .select('*')
-          .eq('code', room.code)
-          .single()
+  const fetchLatestRoom = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('room')
+        .select('*')
+        .eq('code', room.code)
+        .single()
 
-        if (error) throw error
+      if (error) throw error
 
-        if (data) {
-          if (data.status === 'waiting' && room.status === 'playing') {
-            navigate({ to: `/room/${data.code}` })
-            return
-          } else if (data.status === 'finished') {
-            navigate({ to: `/room/${data.code}/game-over` })
-            return
-          }
-
-          setCurrentRoom(data)
-          currentRoomRef.current = data
+      if (data) {
+        if (data.status === 'waiting' && room.status === 'playing') {
+          navigate({ to: `/room/${data.code}` })
+          return
+        } else if (data.status === 'finished') {
+          navigate({ to: `/room/${data.code}/game-over` })
+          return
         }
-      } catch (error) {
-      }
-    }
 
+        setCurrentRoom(data)
+        currentRoomRef.current = data
+      }
+    } catch (error) {
+    }
+  }
+
+  useEffect(() => {
     fetchLatestRoom()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room.code, room.status, navigate])
 
   useEffect(() => {
@@ -84,96 +86,87 @@ export function GamePlayer({ room, currentPlayer }: GamePlayerProps) {
     }
   }, [markedNumbers, currentRoom.code, currentPlayer.id, currentRoom.round])
 
-  useEffect(() => {
-    if (!currentRoom.id) return
+  useRoomEvent<Room>(currentRoom.code, RoomEvents.roomUpdated, (updatedRoom) => {
+    if (updatedRoom.id !== currentRoomRef.current.id) return
+    const previousStatus = currentRoomRef.current.status
+    const previousRound = currentRoomRef.current.round
 
-    const roomUpdateSubscription = supabase.channel(`game-player-room-${currentRoom.id}`)
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'room', filter: `id=eq.${currentRoom.id}` },
-        (payload) => {
-          const updatedRoom = payload.new as Room
-          const previousStatus = currentRoomRef.current.status
-          const previousRound = currentRoomRef.current.round
-          
-          const roundChanged = updatedRoom.round !== previousRound
-          const statusChanged = updatedRoom.status !== previousStatus
-          
+    const roundChanged = updatedRoom.round !== previousRound
+    const statusChanged = updatedRoom.status !== previousStatus
 
-          if (statusChanged) {
-            if (updatedRoom.status === 'waiting') {
-              window.location.href = `/room/${updatedRoom.code}`
-              return
-            } else if (updatedRoom.status === 'finished') {
-              window.location.href = `/room/${updatedRoom.code}/game-over`
-              return
-            }
-          }
-          
-          currentRoomRef.current = updatedRoom
-          
-          setCurrentRoom(updatedRoom)
-          
-          if (roundChanged) {
-            setMarkedNumbers(new Set())
-            setHasCalledBingo(false)
-            setBingoClaims([])
-            setCurrentBingoResult(null)
-            saveCurrentRound(updatedRoom.code, updatedRoom.round)
-            toast.info(`Nova rodada iniciada! (Rodada ${updatedRoom.round})`)
-          }
-        }
-      )
-      .subscribe()
-      
-    return () => {
-      roomUpdateSubscription.unsubscribe()
+    if (statusChanged) {
+      if (updatedRoom.status === 'waiting') {
+        window.location.href = `/room/${updatedRoom.code}`
+        return
+      } else if (updatedRoom.status === 'finished') {
+        window.location.href = `/room/${updatedRoom.code}/game-over`
+        return
+      }
     }
-  }, [currentRoom.id, navigate])
 
-  useEffect(() => {
-    const channel = supabase
-      .channel(`bingo:${currentRoom.id}`)
-      .on('broadcast', { event: 'bingo-claim' }, (event) => {
-        const payload = event.payload as { playerId: number; name: string; avatarConfig?: any; claimId: number; round?: number }
-        if (payload.round && payload.round !== currentRoom.round) return
-        setBingoClaims((prev) => {
-          if (prev.some((c) => c.playerId === payload.playerId && c.status === 'pending')) return prev
-          return [...prev, { claimId: payload.claimId, playerId: payload.playerId, name: payload.name, avatarConfig: payload.avatarConfig, status: 'pending' }]
-        })
+    currentRoomRef.current = updatedRoom
+    setCurrentRoom(updatedRoom)
+
+    if (roundChanged) {
+      setMarkedNumbers(new Set())
+      setHasCalledBingo(false)
+      setBingoClaims([])
+      setCurrentBingoResult(null)
+      saveCurrentRound(updatedRoom.code, updatedRoom.round)
+      toast.info(`Nova rodada iniciada! (Rodada ${updatedRoom.round})`)
+    }
+  })
+
+  useRoomReconnect(currentRoom.code, async () => {
+    const { data } = await supabase.from('room').select('*').eq('id', currentRoomRef.current.id).single()
+    if (!data) return
+    if (data.status !== 'playing') {
+      window.location.href = `/room/${data.code}`
+      return
+    }
+    currentRoomRef.current = data
+    setCurrentRoom(data)
+  })
+
+  useRoomEvent<{ playerId: number; name: string; avatarConfig?: any; claimId: number; round?: number }>(
+    currentRoom.code,
+    RoomEvents.bingoClaim,
+    (payload) => {
+      if (payload.round && payload.round !== currentRoomRef.current.round) return
+      setBingoClaims((prev) => {
+        if (prev.some((c) => c.playerId === payload.playerId && c.status === 'pending')) return prev
+        return [...prev, { claimId: payload.claimId, playerId: payload.playerId, name: payload.name, avatarConfig: payload.avatarConfig, status: 'pending' }]
       })
-      .on('broadcast', { event: 'bingo-result' }, (event) => {
-        const payload = event.payload as { playerId: number; result: 'win' | 'lose'; phrase: string; playerName?: string; avatarConfig?: any }
-        setBingoClaims((prev) =>
-          prev.map((c) =>
-            c.playerId === payload.playerId ? { ...c, status: payload.result, phrase: payload.phrase } : c
-          )
+    },
+  )
+
+  useRoomEvent<{ playerId: number; result: 'win' | 'lose'; phrase: string; playerName?: string; avatarConfig?: any }>(
+    currentRoom.code,
+    RoomEvents.bingoResult,
+    (payload) => {
+      setBingoClaims((prev) =>
+        prev.map((c) =>
+          c.playerId === payload.playerId ? { ...c, status: payload.result, phrase: payload.phrase } : c
         )
+      )
 
-        if (payload.playerId === currentPlayer.id) {
-          setHasCalledBingo(false)
-        }
+      if (payload.playerId === currentPlayer.id) {
+        setHasCalledBingo(false)
+      }
 
-        setCurrentBingoResult({
-          playerId: payload.playerId,
-          result: payload.result,
-          phrase: payload.phrase,
-          playerName: payload.playerName || bingoClaims.find(c => c.playerId === payload.playerId)?.name || 'Jogador',
-          avatarConfig: payload.avatarConfig || bingoClaims.find(c => c.playerId === payload.playerId)?.avatarConfig
-        })
-        
-        setTimeout(() => {
-          setCurrentBingoResult(null)
-        }, 5000)
+      setCurrentBingoResult({
+        playerId: payload.playerId,
+        result: payload.result,
+        phrase: payload.phrase,
+        playerName: payload.playerName || bingoClaims.find(c => c.playerId === payload.playerId)?.name || 'Jogador',
+        avatarConfig: payload.avatarConfig || bingoClaims.find(c => c.playerId === payload.playerId)?.avatarConfig
       })
-      .subscribe()
 
-    setBingoChannel(channel)
-
-    return () => {
-      channel.unsubscribe()
-    }
-  }, [currentRoom.id, currentPlayer.id, currentRoom.round])
+      setTimeout(() => {
+        setCurrentBingoResult(null)
+      }, 5000)
+    },
+  )
 
   const handleNumberClick = (number: number) => {
     setMarkedNumbers(prev => {
@@ -201,7 +194,7 @@ export function GamePlayer({ room, currentPlayer }: GamePlayerProps) {
   }
 
   const handleConfirmBingoCall = async () => {
-    if (!bingoChannel || hasCalledBingo) return
+    if (hasCalledBingo) return
 
 
     setShowBingoConfirmation(false)
@@ -243,16 +236,12 @@ export function GamePlayer({ room, currentPlayer }: GamePlayerProps) {
 
       setHasCalledBingo(true)
 
-      await bingoChannel.send({
-        type: 'broadcast',
-        event: 'bingo-claim',
-        payload: {
-          playerId: currentPlayer.id,
-          name: currentPlayer.name,
-          avatarConfig: currentPlayer.avatar_config,
-          claimId: claim.id,
-          round: currentRoom.round
-        }
+      await publishRoomEvent(currentRoom.code, RoomEvents.bingoClaim, {
+        playerId: currentPlayer.id,
+        name: currentPlayer.name,
+        avatarConfig: currentPlayer.avatar_config,
+        claimId: claim.id,
+        round: currentRoom.round
       })
 
       toast.success('Bingo chamado! Aguardando verificação...')

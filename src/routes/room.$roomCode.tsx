@@ -5,7 +5,8 @@ import { Icon } from '@iconify/react'
 import { toast } from 'sonner'
 import { useRoom } from '~/hooks/useRoom'
 import { useAuth } from '~/lib/auth/auth-context'
-import { supabase } from '~/lib/supabase/client'
+import { useRoomEvent } from '~/hooks/useRoomRealtime'
+import { publishRoomEvent, RoomEvents } from '~/lib/realtime/roomSocket'
 import { WaitingRoomPlayer } from '~/components/game/WaitingRoomPlayer'
 import { WaitingRoomAdmin } from '~/components/game/WaitingRoomAdmin'
 import { GameAdmin } from '~/components/game/GameAdmin'
@@ -69,51 +70,31 @@ function RoomPage() {
     }
   }, [room, roomCode, currentPlayer])
 
-  // Real-time subscription to room status changes
-  useEffect(() => {
-    if (!room) return
+  useRoomEvent<Room>(room ? roomCode : undefined, RoomEvents.roomUpdated, (updatedRoom) => {
+    if (!room || updatedRoom.id !== room.id) return
 
-    const channel = supabase
-      .channel(`room-page-status-${room.id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'UPDATE',
-          schema: 'public',
-          table: 'room',
-          filter: `id=eq.${room.id}`
-        },
-        (payload) => {
-          const updatedRoom = payload.new as Room
-          
-          if (updatedRoom.status === 'playing' && !gameStarted) {
-            setGameStarted(true)
-            setGameFinished(false)
-          } else if (updatedRoom.status === 'waiting' && gameStarted) {
-            setGameStarted(false)
-            setGameFinished(false)
-            toast.info('Voltando à sala de espera')
-          } else if (updatedRoom.status === 'finished' && !gameFinished) {
-            setGameFinished(true)
-            setGameStarted(false)
-            toast.info('O jogo foi finalizado')
-          }
-          
-          if (updatedRoom.round !== room.round) {
-            toast.info(`Nova rodada iniciada! (Rodada ${updatedRoom.round})`)
-          }
-        }
-      )
-      .subscribe()
-
-    return () => {
-      channel.unsubscribe()
+    if (updatedRoom.status === 'playing' && !gameStarted) {
+      setGameStarted(true)
+      setGameFinished(false)
+    } else if (updatedRoom.status === 'waiting' && gameStarted) {
+      setGameStarted(false)
+      setGameFinished(false)
+      toast.info('Voltando à sala de espera')
+    } else if (updatedRoom.status === 'finished' && !gameFinished) {
+      setGameFinished(true)
+      setGameStarted(false)
+      toast.info('O jogo foi finalizado')
     }
-  }, [room?.id, roomCode, currentPlayer, room?.round])
-  
+
+    if (updatedRoom.round !== room.round) {
+      toast.info(`Nova rodada iniciada! (Rodada ${updatedRoom.round})`)
+    }
+  })
+
   const handleJoin = (player: Player) => {
     setCurrentPlayer(player)
     savePlayerToStorage(player, roomCode)
+    publishRoomEvent(roomCode, RoomEvents.playerUpdated, player).catch(() => {})
   }
 
   const handleGameStart = () => {
