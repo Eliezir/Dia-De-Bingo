@@ -24,4 +24,4 @@ bun run deploy
 
 `ALLOWED_ORIGINS` in `wrangler.jsonc` lists the browser origins that may connect.
 
-The app reads the socket URL from `VITE_WS_URL` (default `ws://localhost:8787`). Set it to `wss://<worker>.<account>.workers.dev` in Vercel.
+The app reads the socket URL from `VITE_WS_URL` (default `ws://localhost:8787`). Production: `wss://dia-de-bingo-realtime.eliezirneto.workers.dev`. Set it in Vercel.
